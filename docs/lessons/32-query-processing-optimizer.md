@@ -210,3 +210,11 @@ MySQL 用 `EXPLAIN ANALYZE`（8.0.18+）或 `EXPLAIN FORMAT=TREE`；SQL Server �
 1. 你的 `orders` 表有 1,000 萬列，`status` 欄有索引。`WHERE status = 'pending'`（佔 0.1%）走了 Index Scan，但 `WHERE status = 'completed'`（佔 95%）卻走 Seq Scan。這是優化器的 bug 嗎？為什麼？如果要讓「查 pending」更快、索引更小，你會怎麼建索引？
 2. 下面這個 EF Core 查詢在 PostgreSQL 上很慢：`db.Users.Where(u => u.CreatedAt.Date == today).ToList()`。EXPLAIN 顯示對 users 做了 Seq Scan，雖然 `created_at` 有 B+Tree 索引。請說明原因，並給出兩種修法。
 3. 某報表在測試環境跑 0.2 秒，正式環境跑 40 秒。`EXPLAIN ANALYZE` 顯示一個 Nested Loop，外層估計 `rows=10`、實際 `rows=250000`，內層 `loops=250000`。發生了什麼事？你會依序檢查哪些東西，可能怎麼修？
+
+<details><summary>參考答案</summary>
+
+1. **不是 bug**。95% 的列都要回傳時，走索引等於對幾乎每一列做一次隨機讀 heap，成本遠高於一次循序掃完整張表；優化器靠 MCV 統計知道 'completed' 佔 95%，所以選 Seq Scan 是對的。要讓查 pending 更快、索引更小，建**部分索引（partial index）**：`CREATE INDEX idx_orders_pending ON orders (created_at) WHERE status = 'pending';`，索引只收 0.1% 的列，體積小、容易留在 buffer pool。如果查詢只要少數欄位，還可以用 `INCLUDE` 做成 covering index，走 Index Only Scan。
+2. **原因**：EF Core 把 `u.CreatedAt.Date` 翻成 `date_trunc('day', created_at)` 之類的表達式，欄位被包在函式裡，B+Tree 索引存的是原始 `created_at` 值，無法用來比對（條件不是 sargable）。**修法一**：改寫成範圍條件，讓欄位裸露：`Where(u => u.CreatedAt >= today && u.CreatedAt < today.AddDays(1))`，就能走 Index Range Scan。**修法二**：建表達式索引，例如 `CREATE INDEX ON users ((created_at::date))`（注意 timestamptz 要先處理時區，表達式必須是 IMMUTABLE），並確認 EF 產生的 SQL 和索引表達式完全一致。第一種通常更好，也不受時區影響。
+3. **發生的事**：優化器以為外層只有 10 列，選了 Nested Loop（每一列去內層查一次，10 次很便宜），結果實際有 25 萬列，內層被執行 25 萬次，變成災難。測試環境資料少或分佈不同，所以沒事。**依序檢查**：(a) 統計資訊是否過期：看 `pg_stat_user_tables.last_analyze/last_autoanalyze`，手動 `ANALYZE`；(b) 條件中有沒有**相關欄位**被當成獨立估計，必要時 `CREATE STATISTICS`；或統計抽樣太粗，調高該欄的 `STATISTICS` target；(c) 是否用了函式、型別轉換、CTE 或參數化（generic plan / 參數嗅探）讓優化器無法估計；(d) 內層的 join 欄位有沒有索引。**修**：更新/補強統計資訊後通常會自己換成 Hash Join；改寫查詢讓條件可估計；SQL Server 可用 `OPTION (RECOMPILE)`；最後手段才是 hint（PG 需要 pg_hint_plan 外掛）或暫時 `SET enable_nestloop = off` 驗證假設。
+
+</details>
