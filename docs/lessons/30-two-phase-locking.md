@@ -188,3 +188,12 @@ func Transfer(ctx context.Context, db *sql.DB, from, to int64, amt int) error {
 1. 以下排程是否遵守 2PL？是否會導致不可序列化的結果？`T1: S(A) 讀A  X(B) 寫B  放A  放B`；`T2: X(A) 寫A  放A  S(B) 讀B  放B`（T2 在 T1 放 A 之後才拿到 A）。如果改成 T1 在拿 X(B) **之前**就放掉 A，又會怎樣？
 2. 你的 C# 服務在 MySQL 上偶爾出現 `Deadlock found when trying to get lock`（1213）。程式碼是：交易內先 `SELECT * FROM orders WHERE user_id = ? LOCK IN SHARE MODE`，檢查後再 `UPDATE orders SET status = 'paid' WHERE user_id = ?`，而且 `user_id` 沒有索引。請指出至少兩個造成死結或鎖範圍過大的原因，並提出修正。
 3. 為什麼分散式資料庫（例如 Spanner）比較常用 wound-wait 這類**預防**方式，而不是像單機 PostgreSQL 那樣建等待圖**偵測**死結？
+
+
+<details><summary>參考答案</summary>
+
+1. **第一種遵守 2PL**：T1 先拿 S(A)、X(B)（成長），之後才放 A、B（收縮），放鎖後沒再拿鎖；**T2 則違反 2PL**：放了 A 之後又去拿 S(B)。但因為 T1 已經握著 X(B) 直到最後，T2 的 S(B) 要等 T1 放 B，等價順序是 T1 → T2，結果仍可序列化（違反 2PL 不一定出錯，只是不再「保證」正確）。**第二種**：T1 在拿 X(B) 前先放 A，T1 違反 2PL；T2 可以在 T1 放 A 後立刻寫 A 並在 T1 寫 B 前讀 B，形成 T1→T2（A 上：T1 讀在 T2 寫前）與 T2→T1（B 上：T2 讀在 T1 寫前）的環，**不可序列化**（例如 T2 讀到的 B 是舊的，卻看到新的 A）。
+2. **原因**：(a) **S 鎖升級成 X 鎖**：兩個請求同一個 user 都先拿 S（相容），接著都要 X，互等對方的 S，必死結。(b) **user_id 沒索引**：InnoDB 掃全表，對每一列和縫隙都加 next-key 鎖，等於鎖整張表，不同 user 的請求也互相衝突，死結和等待大增。(c) 多列以不同順序加鎖也會增加死結。**修正**：一開始就用 `SELECT ... FOR UPDATE`（直接拿 X），或乾脆用一句條件更新 `UPDATE orders SET status='paid' WHERE user_id=? AND status='pending'` 並檢查影響列數；在 `user_id` 加索引；交易縮短；捕捉 1213 重試整個交易。
+3. 偵測要建**全域**等待圖：每台機器只知道自己的鎖等待，要把各節點的邊收集起來才能找環，需要額外網路往返、會有時間差造成誤判（phantom deadlock），而且找環期間交易一直卡著。Wound-wait / wait-die 只靠交易時間戳就能在**本地**立即決定等或回滾，不需協調，且保證不成環；舊交易永遠不被犧牲，也避免飢餓。代價是可能多回滾一些其實不會死結的交易，在分散式環境下這個代價比全域偵測划算。Spanner 的 TrueTime 時間戳也讓「誰比較老」有全域一致的判斷依據。
+
+</details>
