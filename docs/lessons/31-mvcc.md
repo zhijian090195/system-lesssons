@@ -179,3 +179,11 @@ SQL Server 預設的 Read Committed 是用鎖的；打開 `READ_COMMITTED_SNAPSH
 1. PostgreSQL 的 RC 下，T1 開始後先 `SELECT balance FROM accounts WHERE id=1` 得到 500。T2 把它改成 300 並 commit。T1 再查一次會看到多少？換成 RR 呢？如果 T1 在 RR 下接著執行 `UPDATE accounts SET balance = balance - 100 WHERE id = 1`，PostgreSQL 和 MySQL InnoDB 的結果分別是什麼？
 2. 你的 PostgreSQL 某張訂單表一週內從 2 GB 長到 20 GB，但資料列數幾乎沒變。請說出最可能的兩個原因，以及你會查哪些地方、怎麼修。
 3. 為什麼說「InnoDB 讀新資料快、讀舊資料慢；PostgreSQL 剛好相反」？在「大量更新 + 長報表查詢」並存的系統裡，兩者各會遇到什麼問題？
+
+<details><summary>參考答案</summary>
+
+1. **RC**：每句 SQL 重新拿快照，第二次會看到 **300**。**RR**：沿用第一句的快照，還是 **500**。**RR 下接著 UPDATE**：PostgreSQL 發現 id=1 在自己的快照之後被 T2 改過，會報 `40001 could not serialize access due to concurrent update`，要整個交易重試（first-committer-wins）。InnoDB 不報錯，UPDATE 走當前讀，用最新的 300 去扣，結果是 **200**；之後 T1 自己 SELECT 也會看到 200（自己寫過的版本），但其他沒改過的列還是讀舊快照。
+2. **原因**：(a) **長交易或 idle in transaction 的連線**拖住 VACUUM，死版本回收不了；(b) **大量 UPDATE/DELETE**（例如頻繁改 status）而 autovacuum 跟不上，或改到有索引的欄位，HOT 失效，連索引也一起膨脹；其他可能還有讀副本開了 `hot_standby_feedback` 加上長查詢，或有遺留的 replication slot / prepared transaction。**查**：`pg_stat_activity`（`state`、`xact_start`、`backend_xmin`）、`pg_stat_user_tables` 的 `n_dead_tup` 和 `last_autovacuum`、`pg_replication_slots`、`pg_prepared_xacts`。**修**：結束長交易，設 `idle_in_transaction_session_timeout`；對這張表調低 `autovacuum_vacuum_scale_factor`、提高 autovacuum 的成本上限；考慮降低 fillfactor，讓 HOT 有空間；空間要真的還給 OS，需要 `pg_repack`（線上）或 `VACUUM FULL`（會鎖表）。
+3. **InnoDB** 原地更新，主鍵索引裡永遠是最新版本，所以讀最新版很快；讀舊版要順著 undo 鏈一路往回找，鏈越長越慢。**PostgreSQL** 每個版本都是 heap 裡獨立的一列，用快照判斷可見性後直接讀，所以讀舊版不需要回溯；但最新版本可能散在別處，掃描時還要跳過大量死版本，索引也可能指到一堆死 tuple。**大量更新 + 長報表**：InnoDB 的 undo 無法 purge，history list length 暴增，長報表本身越讀越慢，其他查詢也受影響，undo 表空間變大；PostgreSQL 則是 VACUUM 回收不了死版本，表和索引膨脹，所有查詢都變慢，嚴重時還要擔心 xid wraparound。共同的解法：報表移到讀副本或資料倉儲、縮短交易，必要時把報表切成小段。
+
+</details>
