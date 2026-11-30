@@ -234,3 +234,11 @@ func hashJoin(orders []Order, users []User) []string {
 1. 某個報表查詢的 `EXPLAIN ANALYZE` 顯示 `Hash Join`，底下的 Hash 節點寫著 `Batches: 32  Memory Usage: 4096kB`，查詢跑了 12 秒，而且伺服器磁碟 I/O 很高。這代表什麼？你可以從哪幾個方向讓它變快？
 2. 你在一個 C# 服務裡看到這段程式：先撈出 5,000 張訂單，然後 `foreach` 每張訂單 `await db.Users.FindAsync(o.UserId)`。從 join 演算法的角度，這是哪一種 join？成本大概取決於什麼？請給出兩種改寫方式。
 3. 你要把每張訂單對應到它的價格級距：`SELECT ... FROM orders o JOIN price_tiers t ON o.amount >= t.min_amount AND o.amount < t.max_amount`。優化器能用 Hash Join 嗎？為什麼？如果 orders 有 1,000 萬列、price_tiers 只有 20 列，你預期它會選哪種演算法？成本大概如何？
+
+<details><summary>參考答案</summary>
+
+1. **代表**：build 端（被做成雜湊表的那張表）放不進 `work_mem`，PostgreSQL 被迫做 Grace Hash Join，把兩邊都切成 32 個分區寫到暫存檔，再一對一對讀回來 build/probe，所以多了大量磁碟寫讀（約 3(M+N) 而不是 M+N）。**加速方向**：(a) 對這個查詢調高 `work_mem`（`SET LOCAL work_mem = '256MB'`，不要全域調，因為每個連線的每個 hash/sort 節點都會用一份）；(b) 讓 build 端變小：確認優化器挑的是較小的那邊、在 join 之前先用 WHERE 過濾、只 SELECT 需要的欄位（雜湊表存的是整列）；(c) 確認統計資訊正確，避免把大表誤估成小表拿去 build；(d) 若有資料傾斜導致某些分區特別大，考慮先處理熱點 key；(e) 報表類查詢可以改用預先彙總的表或物化檢視。
+2. **這是應用層的 Index Nested Loop Join**：外層是 5,000 張訂單，內層每次用主鍵索引查一個使用者。成本主要取決於**外層列數 × 每次網路來回延遲**（5,000 × ~1 ms ≈ 5 秒），資料庫端的索引查找反而很便宜。EF Core 的 change tracker 可能讓重複的 UserId 命中本地快取，但沒命中的仍是一次來回。**改寫一**：讓資料庫做 join，`db.Orders.Where(...).Select(o => new { o.Amount, o.User.Name })` 或 `.Include(o => o.User)`，一次查詢，資料庫自己選 Hash Join 或 Index NLJ。**改寫二**：應用層 Hash Join，`var ids = orders.Select(o => o.UserId).Distinct().ToList(); var users = await db.Users.Where(u => ids.Contains(u.Id)).ToDictionaryAsync(u => u.Id);`，再逐張訂單查 Dictionary，只有 2 次來回。
+3. **不能用 Hash Join**：雜湊只能判斷「相等」，`>=` / `<` 這種範圍條件無法透過雜湊值定位，相近的金額會被打散到不同桶。**預期選擇**：Nested Loop，而且讓 price_tiers（20 列，1 頁）當成放在記憶體的那一邊：掃一遍 orders，每一列去和記憶體裡 20 個級距比對。I/O 成本約等於掃一遍 orders（M + 1），CPU 成本約 1,000 萬 × 20 = 2 億次比較，現代 CPU 幾秒內可完成。PostgreSQL 常會在內層加一個 `Materialize` 節點把 price_tiers 快取起來。若 orders.amount 有索引，也可以反過來用 price_tiers 當外層（20 列），對每個級距做一次 orders 的 Index Range Scan，在只取部分訂單時更快。另一個常見寫法是把級距做成可排序的邊界，用 Sort-Merge 式的範圍 join，或在應用層用二分搜尋。
+
+</details>
