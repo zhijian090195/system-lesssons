@@ -140,3 +140,11 @@ tx.Commit() // 一次本地交易：要嘛兩筆都在，要嘛都不在
 1. 2PC 中，參與者 A 和 B 都已回覆 YES，協調者寫下 COMMIT 決定、送出 COMMIT 給 A 後就當機了，B 沒收到任何決定。B 能自己 commit 嗎？能自己 abort 嗎？這時 B 持有的鎖會怎樣？協調者重啟後怎麼收尾？
 2. 你的 .NET 訂單服務在建立訂單後要發一則 `OrderCreated` 訊息到 RabbitMQ。現在的程式是「先 `SaveChanges()` 再 `Publish()`」。這樣會出什麼問題？改成「先 Publish 再 SaveChanges」能解決嗎？你會怎麼設計？
 3. 一個訂機票 Saga：①建立訂單 → ②扣款 → ③向航空公司開票。步驟 ③ 失敗了，請寫出補償順序。另外，在補償完成前，使用者查詢自己的帳戶看到「已扣款但沒有機票」，這違反了 ACID 的哪個字母？有什麼方法緩解？
+
+<details><summary>參考答案</summary>
+
+1. **B 不能自己 commit，也不能自己 abort**：它回了 YES 就失去單方面決定權。它不知道協調者的決定（也許是 commit，也許有人回 NO 而決定 abort），只能處於 in-doubt 狀態等待，而且**一直持有鎖**，其他要動那些列的交易全部卡住（這正是 2PC 的阻塞問題）。B 也可以去問 A（cooperative termination）：A 已 commit，B 就能放心 commit；但若 A 也不知道，還是只能等。**協調者重啟後**讀自己的日誌，看到 COMMIT 決定，就重新送 COMMIT 給所有還沒 ACK 的參與者（A 收到重複的 COMMIT 也沒關係，要冪等），收齊 ACK 後寫一筆 END 記錄、清掉這筆交易。
+2. **先 SaveChanges 再 Publish**：存檔成功後程式當機或 RabbitMQ 連不上，訊息就丟了，下游（庫存、通知）永遠不知道這筆訂單。**先 Publish 再 SaveChanges**：訊息送出後存檔失敗（約束違反、DB 當機），下游處理了一筆根本不存在的訂單，更糟。兩者都是雙寫問題，資料庫和 broker 之間沒有共同的交易。**設計**：Transactional Outbox。在同一個 EF Core 交易（同一個 `SaveChanges()`）裡寫 `Orders` 和 `OutboxMessages`；背景的 `BackgroundService`（或 Debezium CDC）讀 outbox 送到 RabbitMQ，成功後標記已送。這是 at-least-once，消費端用 message id 去重做到冪等。MassTransit、NServiceBus、CAP 這類框架都有內建 outbox。
+3. **補償順序**（反向）：③ 開票失敗本身不用補償 → 補償 ② **退款** → 補償 ① **取消訂單**（標記為 CANCELLED，通常不直接刪除，保留紀錄）。**違反的是 I（Isolation，隔離性）**：Saga 的每一步都是獨立 commit 的本地交易，中間狀態別人看得到。**緩解**：(a) 語意鎖：訂單維持 `PENDING` 狀態，UI 顯示「處理中」而不是「已完成」；(b) 調整順序，把最可能失敗、又無法補償的步驟往前放，或改成 TCC 先「預授權凍結款項」（Try），開票成功才真正請款（Confirm），失敗就解凍（Cancel），使用者看到的是「預授權」而不是「已扣款」；(c) 補償動作要可重試、冪等，並設定逾時與人工處理的告警。
+
+</details>
