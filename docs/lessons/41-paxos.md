@@ -152,3 +152,11 @@ flowchart LR
 1. 5 個 acceptor（A1～A5）。A1、A2 已接受 (n=3, "X")，A3 已接受 (n=4, "Y")，A4、A5 什麼都沒接受。新的 proposer 用 n=5 送 Prepare，收到 A2、A3、A4 的 Promise。它在第二階段必須提議哪個值？為什麼？此時 "X" 有沒有被選定過？
 2. 同事寫 Go 版 acceptor 時，為了效能把 `promisedN`、`acceptedN`、`acceptedValue` 只放在記憶體的 struct 裡，回覆後才非同步寫磁碟。描述一個「機器重啟後選出兩個不同值」的情境。
 3. 為什麼 Multi-Paxos 選出穩定 leader 後，每個新命令只要一輪 Accept 就能提交，而單一值 Paxos 每次都要兩輪？如果有兩個節點都以為自己是 leader，會不會出錯？會發生什麼？
+
+<details><summary>參考答案</summary>
+
+1. **必須提議 "Y"**。收到的 Promise 裡，A2 帶回 (3,"X")、A3 帶回 (4,"Y")、A4 沒有，規則是沿用**編號最大**的已接受值 → (4,"Y")。**"X" 從未被選定**：它只有 A1、A2 兩票，沒有過半（5 台要 3 票）。而且編號 4 的 proposer 能拿到 Promise 並發出 Accept(4,"Y")，代表它在第一階段問過的過半集合中沒有看到 "X" 被過半接受的跡象；過半重疊保證了若 "X" 真的已被選定，編號 4 的 proposer 一定會看到並沿用 "X"。
+2. **情境**：A1 回了 Promise(n=5)（承諾不接受 < 5），但還沒寫進磁碟就當機重開，記憶體裡的承諾消失。接著舊 proposer 遲到的 Accept(4,"Y") 抵達，A1 以為自己沒承諾過任何事就接受了，於是 "Y" 可能湊到過半（A1 + 另一台）被選定；同時 n=5 的 proposer 依據它在 Promise 中看到的（當時沒有 "Y"）提議 "X"，也湊到過半 → **兩個值都被選定**。同理，已接受的值若遺失，後續 proposer 在 Promise 中就看不到它，可能推出不同的值。**修正**：每次改變 promisedN / accepted 都必須先 fsync（Go 的 `file.Sync()`）再回覆，可以批次 fsync 攤銷成本（group commit），但不能「先回覆再寫」。
+3. **為什麼一輪就夠**：第一階段的作用是「搶到編號 + 問出可能已選定的值」。穩定 leader 用一個編號 n 對**所有未來的 slot** 一次做完 Prepare，acceptor 承諾後，之後每個新 slot 都還沒有人接受過值，所以 leader 可以直接 Accept(n, slot, cmd)，1 次 RTT 就提交。**兩個 leader 不會出錯**：舊 leader 編號較小，新 leader 的 Prepare 讓過半 acceptor 承諾了更大編號，舊 leader 的 Accept 會被拒，無法湊到過半，所以不會提交出矛盾的命令；新 leader 也會沿用舊 leader 可能已選定的值。**代價是活性**：兩者可能互相用更大編號搶，造成 dueling、暫時沒有命令被提交（延遲飆高），直到其中一個退讓（靠逾時、隨機退避或租約）。
+
+</details>
