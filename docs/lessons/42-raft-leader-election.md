@@ -201,3 +201,11 @@ func (n *Node) HandleRequestVote(req VoteReq) VoteResp {
 1. 5 節點叢集，目前 term 是 6。S2 和 S4 幾乎同時逾時，都變成 term 7 的 candidate。S1、S3 投給 S2，S5 投給 S4。結果是什麼？接下來會發生什麼？如果 S1 在投完票後立刻重開機且 `votedFor` 沒有持久化，可能出現什麼問題？
 2. 3 節點 etcd 叢集，S3 被網路隔離 10 分鐘。在**沒有 PreVote** 的情況下，網路恢復那一刻會發生什麼？對 Kubernetes API 有什麼影響？PreVote 如何避免？
 3. 你的團隊想把 etcd 從 3 台擴成 4 台「提高可用性」，並把其中 2 台放在同一個可用區。請指出這個設計的兩個問題，並給出更好的配置。
+
+<details><summary>參考答案</summary>
+
+1. **S2 成為 term 7 的 leader**：S2 拿到 S1、S3 加自己共 3 票 = 過半（5 台要 3 票），**S2 當選**；S4 只有自己加 S5 共 2 票，落選。S2 立刻發心跳，S4 看到 term 7 的 leader 就退回 follower。（若票數分成 2:2:1 都沒過半，就等隨機逾時後 term 8 重選。）**若 votedFor 沒持久化**：S1 重開後忘記自己在 term 7 投過 S2，S4 重送 RequestVote 時 S1 又投給 S4，S4 也湊到 3 票（S4、S5、S1）→ **同一個 term 7 出現兩個 leader**，破壞 Election Safety，可能提交出矛盾的日誌。
+2. **沒有 PreVote**：S3 每次逾時都把 term +1，10 分鐘後 term 可能比叢集大幾千。恢復時它的 RequestVote 帶著超大 term，leader 和另一台看到更大 term 就**被迫降級**；而 S3 日誌落後，拿不到票，叢集要重新選舉一次（term 再拉高）才恢復。期間沒有 leader，**Kubernetes API 寫入（建立 Pod、更新 Deployment）會短暫卡住或逾時**。**PreVote**：S3 正式參選前先問「你們會投我嗎？」，另兩台還持續收到 leader 心跳，回答「不會」，S3 就不加 term，恢復後安靜地當 follower 追上日誌。
+3. **問題一**：4 台的過半是 3，只容忍 1 台故障，跟 3 台一樣，卻多一台要複寫（寫入延遲更高），還多一個故障點。**問題二**：2 台在同一個 AZ，那個 AZ 一掛就剩 2/4，失去過半，整個叢集不能寫。**更好的配置**：用 **3 台分散在 3 個 AZ**（容忍 1 台或 1 個 AZ 故障），要更高容錯就 **5 台分散在 3 個以上 AZ**（例如 2+2+1，任一 AZ 掛掉仍剩 ≥3）。同時確保 AZ 間 RTT 低、磁碟用 SSD，並依 RTT 調 heartbeat / election-timeout。
+
+</details>
