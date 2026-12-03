@@ -178,3 +178,11 @@ S3 的 index 4–7（term 2）被覆蓋掉了，這安全嗎？安全，因為�
 1. 5 節點叢集，leader S1（term 5）的日誌最後一筆是 index 10。各 follower 的 matchIndex 是：S2=10、S3=9、S4=7、S5=4。leader 的 commitIndex 最大可以推到多少？如果 index 9 和 10 都是 term 5 寫的、index 8 是 term 4 寫的，答案會不會變？
 2. 新 leader（term 6）的日誌是 `[1:t1, 2:t1, 3:t4, 4:t5, 5:t6]`（格式 index:term）。某 follower 的日誌是 `[1:t1, 2:t1, 3:t4, 4:t4, 5:t4, 6:t4]`。請描述 leader 用 nextIndex 回退修復這個 follower 的過程，最後 follower 的日誌長什麼樣？被刪掉的日誌有沒有可能曾經被提交？
 3. 你的團隊用 `go.etcd.io/raft` 寫自己的分散式設定服務。同事為了降低延遲，在處理 `Ready` 時改成「**先送出 Messages，再背景 fsync Entries**」。請舉一個會讓已提交資料遺失的情境，並說明正確順序。
+
+<details><summary>參考答案</summary>
+
+1. **commitIndex = 9**。把 leader 自己（10）和 matchIndex 排序：10、10、9、7、4，過半（3 台）都有的最大 index 是第 3 大的值 **9**。index 9 是 term 5（當前 term）寫的，可以直接提交；index 10 只有 S1、S2 兩台，還不行。**若 index 9、10 是 term 5，index 8 是 term 4**：答案不變，仍是 9，而且 index 8（舊 term）會跟著 9 **間接提交**。反過來，如果 index 9 是 term 4 寫的，leader 就**不能**把 commitIndex 推到 9，要等某筆 term 5 的日誌過半（Figure 8 規則）。
+2. 起始 nextIndex = 6。送 prevLogIndex=5、prevLogTerm=6 → follower 第 5 格是 t4，**拒絕**；nextIndex=5，送 prev=(4, t5) → follower 第 4 格是 t4，**拒絕**；nextIndex=4，送 prev=(3, t4) → 一致，**接受**。follower 刪掉 index 4 之後的全部（4:t4、5:t4、6:t4），換成 leader 的 4:t5、5:t6，最後是 `[1:t1, 2:t1, 3:t4, 4:t5, 5:t6]`。（用衝突 term 加速時，follower 回報「衝突 term=4、它的第一個 index=3」，leader 可以少退幾次。）**被刪的日誌不可能曾被提交**：若 index 4 的 t4 已提交，依 Leader Completeness 它一定出現在 term 6 leader 的日誌裡，但 leader 的 index 4 是 t5，所以它沒被提交過。
+3. **情境**：3 節點，leader S1 先送 AppendEntries，S2 收到後也「先回覆、背景 fsync」，S1 自己也還沒 fsync。S1 把 S1+S2 算成過半，提交並回覆客戶端 OK。接著 S1、S2 同時斷電（例如同一台主機或同一個機櫃），日誌沒落盤就消失。重開後三台都沒有這筆，選出的新 leader 也沒有 → **客戶端收到 OK 的資料遺失**；更糟的是 S2 可能已經投過票卻忘了，或之後在同一 index 接受別的日誌，造成狀態機分歧。**正確順序**：處理 `Ready` 時 **先把 HardState 和 Entries 持久化（fsync）→ 再送 Messages → 再套用 CommittedEntries → 呼叫 `Advance()`**。（leader 自己的 fsync 可以跟送訊息平行（Raft 作者的博士論文有討論這個優化），但 leader 的那份要算進過半時必須已落盤；簡單起見，先 fsync 最安全。）要降延遲應該用 **批次 fsync（group commit）** 和 pipeline，而不是跳過持久化。
+
+</details>
