@@ -178,3 +178,11 @@ ZooKeeper 版本的經典食譜一模一樣，只是換成 **ephemeral + sequent
 1. 你的 3 個 Go 副本用 etcd 鎖（lease TTL 10 秒）保護「每晚把發票檔寫到 S3 的同一個路徑」。副本 A 拿到鎖後遇到 15 秒的 GC 停頓。請描述會發生什麼錯誤，並說明怎麼用 fencing token 修正（token 從哪裡來、誰負責檢查）。
 2. 監控告警：etcd 回報 `mvcc: database space exceeded`，Kubernetes 不能建立新 Pod。同事說：「我刪掉一堆舊的 ConfigMap 了，應該就好了吧？」為什麼不會好？請列出正確的處理步驟，以及怎麼預防再發生。
 3. 在 ZooKeeper 上，100 個客戶端搶同一把鎖，天真的做法是大家都 watch 同一個 `/lock` 節點，誰建成功誰拿鎖。這有什麼效能問題？請用 ephemeral + sequential znode 描述更好的做法，並說明持鎖者當機時鎖怎麼被釋放。
+
+<details><summary>參考答案</summary>
+
+1. **會發生什麼**：A 停頓期間 lease 沒續約，10 秒後過期，A 的鎖 key 被刪，B 拿到鎖開始寫 S3。A 15 秒後醒來，**不知道自己已失去鎖**，繼續把它寫到一半的內容寫進同一個路徑 → 兩個副本交錯覆蓋，發票檔內容錯亂或被舊資料蓋掉。**修正**：拿鎖時取得全域遞增的 **fencing token**（例如 `m.Header().Revision` 或鎖 key 的 create_revision），每次寫入都附上；**由下游儲存檢查**：記住看過的最大 token，比它小的寫入一律拒絕。S3 本身不會檢查 token，所以要改成寫入帶條件的儲存（例如資料庫的 `UPDATE ... WHERE token < $new`、或把 token 放進物件路徑／條件寫入），或在寫入前再用 etcd txn 確認鎖 key 仍存在且 revision 相同（只能縮小窗口，不能完全消除）。此外程式要監看 `sess.Done()`，一旦關閉立刻停手。
+2. **為什麼不會好**：etcd 是 MVCC，刪除只是寫入一筆新的「刪除版本」，舊版本仍留在歷史裡；而且 bbolt 檔案釋放的頁只標記為可重用，檔案大小不會縮。超過 quota 後 etcd 會觸發 **NOSPACE alarm**，叢集只接受讀取和刪除，就算空間降下來 alarm 也不會自己解除。**步驟**：(1) 用 `etcdctl endpoint status` 取得目前 revision；(2) `etcdctl compact <rev>` 清掉舊版本；(3) **一台一台**執行 `etcdctl defrag` 把檔案縮回來；(4) `etcdctl alarm disarm` 解除告警；(5) 確認 Kubernetes 恢復寫入。**預防**：設定 `--auto-compaction-retention`（kube-apiserver 預設也會定期 compact）、定期 defrag、監控 DB 大小並設告警、必要時調高 `--quota-backend-bytes`（不超過約 8 GB），並找出是誰在大量寫入（例如頻繁更新的 Event 或大型 CRD）。
+3. **問題**：100 個客戶端都 watch 同一個 `/lock`，每次鎖被釋放，ZooKeeper 要**同時通知 100 個人**，100 個人同時衝去建節點，只有 1 個成功，其餘 99 個再重新註冊 watch——這是**羊群效應（herd effect）**，造成 ZK 和網路的尖峰負載，鎖越熱越嚴重。**更好的做法**：每個客戶端在 `/locks/job/` 下建立 **ephemeral + sequential** 節點（得到 `lock-0000000042` 這樣的名字），列出所有子節點：**自己是最小編號就拿到鎖**；否則**只 watch 編號比自己小的前一個節點**。前一個節點消失時只通知一個人，他再檢查自己是不是最小。這樣每次釋放只喚醒一個客戶端，而且天然公平（先來先得）。**持鎖者當機**：它的 session 停止心跳，逾時後 session 過期，**ephemeral 節點自動被刪除**，下一號收到 watch 通知接手。sequential 編號（或 zxid）也可以當 fencing token。
+
+</details>
