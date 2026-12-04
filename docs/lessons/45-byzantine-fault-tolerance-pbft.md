@@ -167,3 +167,10 @@ n = 4 時每輪大約十幾則訊息還好；n = 100 時每輪約上萬則訊息
 2. 同事說：「PBFT 的 prepare 階段已經保證大家對序號 7 的內容一致了，commit 階段是多餘的，刪掉可以省一輪延遲。」請用 view change 的情境說明為什麼不能刪。
 3. 4 家馬來西亞公司（n = 4）要共用一份「誰欠誰多少貨款」的帳本，彼此不完全信任。(a) 為什麼不能由其中一家跑 Raft leader？(b) 如果 primary 是作弊的那家，它對 A、B 說序號 12 是「X 付款 1 萬」，對 C 說序號 12 是「X 付款 100」，PBFT 會發生什麼事？(c) 客戶端要怎麼確定拿到的查詢結果可信？
 
+<details><summary>參考答案</summary>
+
+1. **PBFT**：n = 7 ≥ 3f+1，所以 **f = 2**；每個階段的法定人數是 **2f+1 = 5**（prepared 需要 pre-prepare 加 2f = 4 個 prepare，committed 需要 5 個 commit，客戶端等 f+1 = 3 個相同回覆）。**Raft**：7 台過半是 4，可以容忍 **3 台當機**。差別在於當機的節點不會說謊，法定人數交集只要「有一台」就能傳遞真相；拜占庭節點會說謊，交集裡誠實的人必須至少 f+1 台，所以每容忍一個故障要多付一台。
+2. prepared 只保證「**在 view v 裡**」序號 7 只可能是請求 X。假設沒有 commit 階段：副本 0 收到 2f 個 prepare 後就執行 X 並回覆客戶端，但其他副本可能還沒 prepared（訊息延遲或被壞 primary 擋住）。接著發生 view change，新 primary 收集的 2f+1 個 VIEW-CHANGE 裡**可能沒有任何人帶著序號 7 的 prepared 證據**，於是把序號 7 給了另一個請求 Y，其他副本執行 Y，**副本 0 與其他人分歧**，客戶端也拿到錯的結果。有了 commit：要執行前必須收到 2f+1 個 commit，代表至少 f+1 個**誠實**副本已經 prepared；任何 2f+1 人的 VIEW-CHANGE 集合與它們的交集至少一台誠實副本，新 view 一定會沿用 X。所以 commit 是讓決定撐過換 leader 的關鍵，不是多餘的一輪。
+3. (a) Raft 信任 leader 和每一則回覆。當 leader 的公司可以亂排順序、竄改內容，或謊稱其他人已經確認；當 follower 的公司也可以謊稱「已寫入」，讓不安全的提交發生。沒有一方應該拿到這種權力。(b) n = 4、f = 1。在 PBFT 裡，prepared 要「pre-prepare + 2f = 2 個來自不同 backup 的相符 PREPARE」，committed 要 2f+1 = 3 個 COMMIT。A、B 各自收到「1 萬」並互相交換 PREPARE，所以 A、B 都能 prepared「1 萬」；C 只有自己一票，「100」**永遠湊不到法定人數**。接著「1 萬」若拿到 A、B 加上 primary 的 COMMIT，就會在 A、B 提交；C 沒有執行序號 12，之後靠 checkpoint 或狀態同步追上，也一樣是「1 萬」。若 primary 連 COMMIT 也不送，序號 12 卡住，backup 計時器逾時，觸發 **view change 換掉作弊的 primary**；新 primary 從 VIEW-CHANGE 證據裡延續已 prepared 的「1 萬」。無論哪種情況，**兩個版本不可能都被提交**，作弊最多造成延遲；C 手上那份帶 primary 簽章、內容矛盾的 pre-prepare 就是作弊的證據。(c) 客戶端把查詢送給所有副本（或至少 2f+1 台），等到 **f+1 = 2 個內容相同**的回覆才採用，因為其中至少一個來自誠實節點；只問一家（尤其是自己對口的那家）不能信。
+
+</details>
