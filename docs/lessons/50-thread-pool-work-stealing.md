@@ -139,3 +139,11 @@ flowchart TB
 1. 你要處理 100 張發票，4 個 worker。其中 10 張是大型 PDF，每張 9 秒；其餘 90 張每張 1 秒。(a) 如果用**靜態分配**，每個 worker 依序拿 25 張，而 10 張大 PDF 剛好都在第一份，總共要多久？(b) 改用共享佇列或 work stealing（誰閒誰拿），理論上最少要多久？為什麼實際會接近這個值？
 2. 一個 ASP.NET Core 服務在 controller 裡寫 `var data = _http.GetStringAsync(url).Result;`。平時正常，但流量尖峰時 CPU 只有 15%，p99 延遲卻從 200ms 漲到 10 秒以上。發生了什麼事？怎麼確認？怎麼修？
 3. Work stealing 裡，為什麼擁有者從 deque 的**尾端**拿（LIFO），小偷卻從**頭端**偷（FIFO）？請至少說出兩個理由。
+
+<details><summary>參考答案</summary>
+
+1. (a) 第一個 worker：10 × 9 + 15 × 1 = **105 秒**；其他三個各 25 秒。總時間由最慢的決定，所以是 **105 秒**，另外三個 worker 有 80 秒在閒著。(b) 總工作量 = 90 + 90 = 180 秒，4 個 worker 平分的下限是 **45 秒**。誰閒誰拿時，忙著做大 PDF 的 worker 不會再接新工作，其他 worker 自動多做小張的，負載自然攤平；若先排大的（或大工作被先偷走），最後只剩 1 秒的小工作收尾，各 worker 完成時間最多差約 1 秒，所以實際會很接近 45 秒。這就是動態分配 / work stealing 不需要事先知道工作大小的好處。
+2. **ThreadPool 飢餓**：`.Result` 讓處理請求的池子執行緒卡著等 HTTP 回應（sync over async）。尖峰時所有 worker 都被這樣卡住，而 HTTP 完成後需要執行的 continuation 也要排隊等池子執行緒，池子只能慢慢加執行緒，所以 CPU 很閒、延遲卻爆高。確認：`dotnet-counters monitor -n <程序>` 看 `ThreadPool Queue Length` 持續升高、`ThreadPool Thread Count` 慢慢爬升；或用 `dotnet-stack` / dump 看到大量執行緒停在 `Task.Wait`、`.Result`。修法：**async all the way**，改成 `var data = await _http.GetStringAsync(url);`，controller 方法回傳 `Task<IActionResult>`；調高 `ThreadPool.SetMinThreads` 只是止痛藥。
+3. (1) **減少衝突**：擁有者和小偷在兩端操作，平常不會碰到同一個元素，擁有者的 push/pop 幾乎不用鎖，只有剩最後一個元素時才需要 CAS 競爭。(2) **cache 局部性**：擁有者做最新產生的工作，相關資料還在自己核心的 cache 裡。(3) **偷大的**：在分治演算法中，最舊的工作通常是最靠近根的大塊工作，偷一次就能分到很多工作，偷的次數少、同步成本低。(4) 擁有者 LIFO 也讓遞迴工作的 deque 長度保持較小（類似深度優先），記憶體用量較低。
+
+</details>
