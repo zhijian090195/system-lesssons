@@ -207,3 +207,11 @@ node* pop(stack* s) {
 
 2. 判斷下列各是 blocking、lock-free 還是 wait-free，並說明理由：(a) 用 sync.Mutex 保護的計數器；(b) 用 CompareAndSwap 迴圈做的計數器加一；(c) x86 上的 atomic.AddInt64；(d) 用 for !flag.CompareAndSwap(0, 1) {} 自己寫的 spinlock 保護的計數器。
 3. 你的 Go 服務在 64 核心機器上，所有 goroutine 每個請求都對同一個 atomic.Int64 計數器做 Add(1)。壓測時發現 CPU 用量很高但吞吐量上不去，pprof 顯示大量時間花在這個 Add 上。為什麼原子操作也會慢？請提出一種改善設計，並說明讀取總數時要付出什麼代價。
+
+<details><summary>參考答案</summary>
+
+1. 時間軸：堆疊 A → B → C。T1 讀到 old = A、old->next = B，還沒 CAS 就被搶佔。T2 pop A、T3 pop B，兩者都 free；接著有人 push 新節點，malloc 重用了 A 的位址，堆疊變成 A' → C。T1 醒來，CAS 比較 head == A 成功，把 head 設成已釋放的 B：堆疊壞掉、use-after-free（這就是 **ABA**）。另外 T1 讀 old->next 時 A 可能已被 free，本身就是讀已釋放記憶體。修法：(1) **帶版本號的指標**，把 (指標, 計數器) 用雙字 CAS（CMPXCHG16B）一起比較；(2) **Hazard pointers** 或 **epoch-based reclamation / RCU**，確定沒有執行緒還在看這個節點才 free。Go 有 GC，只要 T1 還持有 A 的參照，A 就不會被回收、位址不會被重用，所以不會 ABA。但如果用 **sync.Pool 或自己的物件池重用節點**，同一個節點物件會重新被 push，ABA 就會再出現。
+2. (a) **Blocking**：持鎖的 goroutine 被暫停，其他人都得等。(b) **Lock-free**：某人 CAS 失敗一定是別人成功，整體總在前進，但個別 goroutine 理論上可能一直失敗（非 wait-free）。(c) **Wait-free**：x86 用一條 LOCK XADD 完成，每條執行緒都在有限步內完成，不需要重試（ARM 上若編成 LL/SC 迴圈則嚴格來說是 lock-free）。(d) **Blocking**：雖然只用了 CAS，但它是一把鎖；持鎖者被搶佔時，其他人原地空轉，系統沒有前進。
+3. 原子操作要求 CPU 取得該 **cache line 的獨佔權**（MESI 的 Modified/Exclusive），64 個核心輪流搶同一條 cache line，資料在核心之間來回搬（cache line ping-pong），每次 Add 可能要上百個 cycle，而且全部序列化：等於一個隱形的全域鎖。改善：**分片計數器**，例如每個 P／CPU（或按 goroutine id、隨機挑一格）一個計數器，陣列中每格用 padding 撐滿 64 位元組，避免 false sharing；寫入只碰自己那格，幾乎沒有競爭。代價：**讀取總數要把所有分片加總**（O(分片數)），而且讀到的是一個近似的瞬間值，不是跟所有寫入嚴格同步的線性一致值；對監控指標通常完全可以接受。另一種做法是每個 goroutine 本地累計，定期批次加到全域計數器。
+
+</details>
