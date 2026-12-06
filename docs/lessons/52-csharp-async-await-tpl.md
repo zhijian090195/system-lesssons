@@ -207,3 +207,11 @@ static async Task WorkAsync()
 
 2. 你要把 2,000 張發票送到 MyInvois，對方限制同時最多 10 個請求，每次約 500ms。比較三種寫法：(a) `await Task.WhenAll(invoices.Select(SubmitAsync))`；(b) `Parallel.ForEach(invoices, inv => SubmitAsync(inv).Wait())`；(c) `Parallel.ForEachAsync` 加 `MaxDegreeOfParallelism = 10`。各有什麼問題或好處？(c) 理想情況下大約要多久？
 3. 一個 WPF 程式在按鈕事件裡寫 `var s = LoadAsync().Result;`，`LoadAsync` 裡 `await _http.GetStringAsync(url)` 沒有加 `ConfigureAwait(false)`。按下去會怎樣？為什麼？給兩種修法。同樣的 `LoadAsync().Result` 放在 ASP.NET Core controller 裡會死結嗎？會有什麼別的問題？
+
+<details><summary>參考答案</summary>
+
+1. 順序是 **A、B、C、D、E**。呼叫 `WorkAsync()` 時，第一個 await 之前同步執行，所以先印 B；`Task.Delay` 還沒完成，WorkAsync 回傳未完成的 Task，Main 繼續印 C；`await t` 讓 Main 也暫停；100ms 後計時器觸發，D 印出，WorkAsync 完成後 Main 的 continuation 才印 E。Console app 沒有 SynchronizationContext，continuation 跑在 ThreadPool 上，所以 **D 不一定（通常不會）和 A 同一條執行緒**。換成 `Task.CompletedTask`：awaiter 的 `IsCompleted` 是 true，走快速路徑直接往下，順序變成 **A、B、D、C、E**，而且 D 和 A 在同一條執行緒。
+2. (a) **沒有限流**：2,000 個請求幾乎同時送出，會觸發對方的速率限制（429）或被封鎖，自己這邊也可能撐爆連線池；不佔執行緒是它的優點，但不能直接用。(b) **最差**：用 CPU 平行的工具包 I/O，每條 worker 執行緒在 `.Wait()` 上卡住（sync over async），同時數量由 ThreadPool 決定、不受控，還會造成 ThreadPool 飢餓。(c) **正確**：同時最多 10 個、等待時不佔執行緒，支援 CancellationToken。理想時間約 2000 ÷ 10 × 0.5 秒 = **100 秒**。等價寫法：`SemaphoreSlim(10)` + `Task.WhenAll`。再加上 Polly 對 429/5xx 做重試與退避更穩。
+3. **死結，UI 凍結**。`.Result` 讓 UI 執行緒阻塞等待；HTTP 完成後，await 的 continuation 要透過 UI 的 SynchronizationContext 回到 UI 執行緒執行，但 UI 執行緒正在等 `LoadAsync` 完成，兩邊互等。修法：(1) 一路 async：`private async void Button_Click(...) { var s = await LoadAsync(); }`；(2) 在 `LoadAsync`（尤其是函式庫）裡用 `await _http.GetStringAsync(url).ConfigureAwait(false)`，continuation 改在 ThreadPool 跑，就不需要 UI 執行緒（但這只是避開死結，UI 仍然會在等待期間凍結，所以 (1) 才是正解）。**ASP.NET Core 沒有 SynchronizationContext，不會死結**，但每個請求的池子執行緒會被 `.Result` 卡住，流量大時造成 **ThreadPool 飢餓**：CPU 很閒、延遲暴增、`ThreadPool Queue Length` 一直升高。
+
+</details>
