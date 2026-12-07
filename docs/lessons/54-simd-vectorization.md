@@ -173,3 +173,13 @@ static float Sum(ReadOnlySpan<float> data)
    (d) s += a[i];（float，沒有加 -ffast-math）
 2. 你的 ERP 有 1,000 萬筆訂單，每筆是一個有 12 個欄位的 struct（AoS）。要算 sum(price × qty)。為什麼改成 SoA（price[]、qty[] 各一條陣列）會快很多？請從 cache line 和 SIMD 兩個角度說明，並舉出一個用了同樣原理的資料庫或檔案格式。
 3. 同事的 Dockerfile 用 gcc -O3 -march=native 編譯一個 C 寫的影像處理模組。在他的開發機（支援 AVX-512）上跑得很好，部署到雲端另一種 x86 機型後，容器一啟動就因 Illegal instruction 當掉。原因是什麼？請提出兩種修法，並說明各自的取捨。
+
+<details><summary>參考答案</summary>
+
+1. (a) **可以**：每個 i 互相獨立、記憶體連續，是教科書例子，主迴圈一次算 8 個。(b) **不行**：迴圈攜帶相依，a[i] 要等 a[i-1] 算完，8 個 lane 無法同時進行。這種一階遞迴只能換演算法（例如平行前綴掃描 prefix scan），通常不值得硬做。(c) **可以**：編譯器把 if 轉成「比較產生遮罩 → 和 a[i] 做 AND（不符合的 lane 變 0）→ 向量累加」，最後再把 8 個 lane 水平加總。整數加法有結合律，改變順序不影響結果。(d) **預設不行**：浮點加法沒有結合律，向量化會改變相加順序、可能改變結果，所以編譯器不敢。改法：加 -ffast-math 或 -fassociative-math 同意重排；或自己用多個累加器／intrinsics 明確寫出向量加總（像 C# 的 `Vector<float>` 範例），接受最後幾位小數的差異。
+
+2. **Cache line**：AoS 每筆 struct 有 12 個欄位，大約佔滿一條 64 位元組的 cache line；讀 price 和 qty 時整條都被搬進來，但只用到十幾個位元組，大部分記憶體頻寬浪費在不需要的欄位上。SoA 的 price[] 和 qty[] 是連續的，每條 cache line 的每個位元組都有用，硬體預取（prefetch）也很容易預測。**SIMD**：SoA 一條向量載入指令就拿到 4 個（AVX2 的 double）或更多相鄰的 price，乘法和累加都能整排做；AoS 的 price 散在不同 struct 裡，要用 gather 或一個個撿，往往讓向量化不划算。同樣原理：**列式資料庫**（ClickHouse、DuckDB、Redshift、BigQuery）和 **Parquet / ORC** 檔案格式，按欄存放，分析查詢只讀需要的欄位，再用向量化執行引擎處理。
+
+3. **原因**：-march=native 讓 gcc 針對**編譯當下那台機器**的 CPU 產生指令，包括 AVX-512。docker build 在開發機上跑，所以 image 裡的二進位檔含有 AVX-512 指令；雲端那台 CPU 不支援，第一次執行到就觸發 SIGILL。容器不會隔離 CPU 指令集，它和主機共用同一顆 CPU（第 12 堂）。**修法 1：鎖定保守的基準**，例如 -march=x86-64-v2 或 x86-64-v3（v3 大致包含 AVX2）。簡單、穩定，但在高階機器上用不到 AVX-512 的額外效能。**修法 2：執行期偵測再分派**：同一個二進位檔裡編好多個版本（gcc 的 target_clones／function multiversioning，或自己用 `__builtin_cpu_supports("avx512f")` 判斷），啟動時挑最好的版本。每台機器都拿到最佳效能，但程式碼和測試更複雜、二進位檔變大。如果還要跑在 ARM 的 Graviton 上，另外需要 docker buildx 做多架構 image，並提供 NEON 版本或可攜的純量版本。固定部署機型也能暫時避開，但只是迴避問題。
+
+</details>
