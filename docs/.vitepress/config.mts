@@ -14,6 +14,7 @@ export default withMermaid(
     base: '/system-lesssons/',
     cleanUrls: true,
     lastUpdated: false,
+    ignoreDeadLinks: 'localhostLinks',
     mermaid: {
       fontFamily,
       securityLevel: 'strict'
