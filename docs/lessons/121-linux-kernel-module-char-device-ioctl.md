@@ -311,3 +311,22 @@ flowchart TD
 2. **選鎖**：你要替一張自製的 USB 條碼掃描卡寫驅動。硬體每掃到一筆條碼就觸發中斷，中斷處理函式把條碼放進一個環狀緩衝區；使用者程式用 `read` 把條碼取走。(a) 保護環狀緩衝區應該用 mutex 還是 spinlock？(b) `read` 那一端要用 `spin_lock` 還是 `spin_lock_irqsave`？為什麼？(c) 緩衝區是空的時候，`read` 應該怎麼做才不會讓使用者程式一直空轉？
 
 3. **思考題**：同事說：「我們的 K8s 節點要監控每個容器的 TCP 重傳次數，我寫了一個核心模組，用 DaemonSet 搭配 `privileged: true` 在每個節點上 `insmod`。」從第 12、61 堂和這堂的觀念，指出這個做法的風險，並提出更好的方案。
+
+<details><summary>參考答案</summary>
+
+1. **`memcpy` 取代 `copy_to_user` 的風險**
+   - **頁被換出或尚未對映**：`copy_to_user` 在存取使用者位址時有例外表（exception table）保護，碰到 page fault 會正常處理（把頁換回來）或回傳「沒拷完的位元組數」，驅動再回 `-EFAULT`。`memcpy` 沒有這層保護，若位址無效會直接造成 kernel oops；在開了 SMAP 的 CPU 上，核心直接碰使用者頁本身就會觸發例外。
+   - **惡意傳入核心位址**：`copy_to_user` 會先用 `access_ok` 檢查位址落在使用者空間範圍內。`memcpy` 不檢查，攻擊者可以把 `ubuf` 指向核心記憶體，讓驅動把資料寫進核心任意位置（改掉 cred 結構就能提權），反方向的 `copy_from_user` 改成 `memcpy` 則會洩漏核心資料。「我機器上能跑」只是因為正常程式傳的都是合法位址。
+
+2. **條碼掃描卡驅動**
+   - (a) 用 **spinlock**。中斷處理函式不能睡眠，而 mutex 拿不到鎖時會睡眠，所以只要有一方在中斷情境，就只能用 spinlock。
+   - (b) `read` 那端要用 **`spin_lock_irqsave`**。如果只用 `spin_lock`，`read` 拿著鎖時同一顆 CPU 來了中斷，中斷處理函式也去搶同一把鎖，就會在同一顆 CPU 上自己等自己，形成死結（第 9 堂）。`irqsave` 會在持鎖期間關掉本 CPU 的中斷，並保存原本的中斷狀態，解鎖時再還原。
+   - (c) 用 **wait queue**：緩衝區空的時候呼叫 `wait_event_interruptible(wq, 有資料)` 讓行程睡眠（狀態變成 TASK_INTERRUPTIBLE，第 1 堂），中斷處理函式放入條碼後呼叫 `wake_up_interruptible(&wq)`。若檔案以 `O_NONBLOCK` 開啟就直接回 `-EAGAIN`，再實作 `poll`，讓使用者程式可以用 epoll（第 7 堂）等待。
+
+3. **用 privileged DaemonSet 去 `insmod` 的風險**
+   - 核心模組跑在 ring 0，沒有任何隔離，一個空指標就讓整個節點 kernel panic，上面所有 Pod 一起掛掉，爆炸半徑是整台節點。
+   - `privileged: true` 等於拿掉第 12 堂講的 namespace、cgroup、capability 隔離，容器被入侵就等於節點被入侵。
+   - 模組必須對每個核心版本重新編譯，雲端節點映像（GKE COS、AKS Ubuntu）自動升級後就載入失敗，而且很多受管節點或 Secure Boot 環境根本不允許載入未簽章模組。
+   - **更好的方案**：用第 61 堂的 **eBPF**。程式在載入前會經過 verifier 檢查，不會讓核心崩潰；配合 CO-RE/BTF 一份程式就能跑在多個核心版本上。例如掛在 `tcp_retransmit_skb` tracepoint 上，按 cgroup id 統計，再對應回 Pod。現成工具有 Cilium/Hubble、Pixie、Inspektor Gadget，或直接用 node-exporter 的 `/proc/net/netstat` 指標。仍然需要權限，但可以只給 `CAP_BPF`、`CAP_PERFMON` 這類較小的 capability。
+
+</details>
