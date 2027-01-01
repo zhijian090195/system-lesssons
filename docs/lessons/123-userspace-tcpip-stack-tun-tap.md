@@ -332,3 +332,11 @@ Linux 核心的 `before()` / `after()` 巨集就是這樣寫的。
 2. **序號題**：你的 stack 回 SYN+ACK 時 `seq=1000`。對方接著送了 5 bytes 的資料，然後送 FIN。請寫出你依序回給對方的每個封包的 seq 和 ack 值（假設對方的 ISN 是 5000，而你用 ACK+資料回聲，最後回 FIN+ACK）。
 
 3. **設計題**：Tailscale 在不能建立 TUN 裝置的環境（例如某些沒有 `NET_ADMIN` 權限的容器或 serverless 平台）會改用 gVisor netstack 的「userspace networking」模式。請說明 (a) 為什麼沒有 TUN 也能運作（提示：應用程式要怎麼把流量交給它？），(b) 跟 TUN 模式比起來，它在效能和透明度上各有什麼代價。
+
+<details><summary>參考答案</summary>
+
+1. **忘了加 `IFF_NO_PI`**：沒有這個旗標時，核心會在每個封包前面多塞 4 bytes 的 packet information（2 bytes flags，加上 2 bytes 協定種類，IPv4 是 `0x0800`）。所以 `buf[0]` 其實是 flags 的第一個 byte，通常是 `0x00`，`buf[0]>>4` 算出來的「版本」就是 0。程式以為這不是 IPv4 就丟掉了，ping 當然沒回應。就算你硬去解析，位移錯了 4 bytes，所有欄位都是錯的。寫回去時核心也期待前面有這 4 bytes。修法：建立時加上 `IFF_NO_PI`，或者讀的時候跳過前 4 bytes、寫的時候自己補上。
+2. **序號**：對方 SYN 的 seq=5000。你回 SYN+ACK：**seq=1000, ack=5001**。對方回 ACK（seq=5001, ack=1001），接著送 5 bytes 資料（seq=5001）。你回 ACK+回聲 5 bytes：**seq=1001, ack=5006**。對方送 FIN（seq=5006）。你回 FIN+ACK：**seq=1006, ack=5007**（FIN 佔一個序號，你送出的 5 bytes 也讓自己的 seq 前進到 1006）。最後對方回 ACK：seq=5007, ack=1007。
+3. **Tailscale userspace networking**：(a) 沒有 TUN 就沒有「虛擬網卡」能攔截 OS 的流量，所以改成讓應用程式**主動把流量交給它**：tailscaled 開一個 SOCKS5 或 HTTP proxy（例如 `localhost:1055`），應用程式透過 `ALL_PROXY` 之類的設定連過去。tailscaled 在自己的行程裡跑 gVisor netstack，自己組 TCP/IP 封包，再用 WireGuard 加密，透過**一般的 UDP socket** 送出（這不需要 `NET_ADMIN`）。進來的連線則由 netstack 接下，再用一般 socket 連到本機服務。(b) 代價：**效能**方面，多了 proxy 這一跳和幾次使用者態複製，TCP 由 Go 實作，沒有核心 stack 的多年優化和 GSO/GRO 之類的 offload，CPU 用量較高、吞吐量較低。**透明度**方面，應用程式必須支援並設定 proxy，不支援的程式就連不到；ICMP（ping）和部分 UDP 用不了；系統路由表、`ip`、`tcpdump` 都看不到 tailnet；本機服務看到的來源位址是 localhost，而不是真正的 tailnet IP。
+
+</details>
