@@ -316,3 +316,12 @@ func merge(its []*iter, bottom bool) []kv {
 2. **墓碑復活題**：key `a` 在最舊的 SST-1 裡值是 `v1`。之後 `Delete(a)` 的墓碑被 flush 到 SST-2。現在 compaction 只合併 SST-2 和更新的 SST-3（不包含 SST-1），如果這次合併就把墓碑丟掉，`Get(a)` 會回傳什麼？什麼條件下才能安全丟掉墓碑？
 
 3. **估算題**：每筆約 100 bytes，memtable 4 MB，採 size-tiered（每 4 個同級檔合併成一個上一級檔），總資料 10 GB。(a) 大約會有幾級？(b) 每筆資料一生大約被重寫幾次（寫放大，含 WAL）？(c) 若有 8 個 SST、每個 bloom 誤判率 1%，Get 一個不存在的 key，平均要做幾次真正的 SST 讀取？
+
+
+<details><summary>參考答案</summary>
+
+1. **崩潰題**：(a) 已經回覆「成功」的寫入可能還在 bufio 或 page cache 裡，斷電就會丟掉最多約 10ms 的資料。使用者以為寫進去了，其實沒有，違反 ACID 的 **D（Durability，持久性）**。正確的 group commit 是「多筆一起 fsync，fsync 完成後才一起回覆」。(b) 靠每筆紀錄的 **CRC 和長度**：`io.ReadFull` 讀不滿 header 或 key/value，或者 CRC 對不上，就代表這是寫到一半的紀錄，停在它的前一筆，並把檔案 truncate 到這個位置。
+2. **墓碑復活題**：`Get(a)` 會回傳 **`v1`**，已刪除的資料「復活」了。只有在這次合併已經涵蓋這個 key 所有更舊的版本（key 範圍重疊的更舊檔案都參與合併，也就是合併到最底層），而且沒有仍在使用的快照需要舊版本時，才能安全丟掉墓碑。
+3. **估算題**：(a) 10 GB ÷ 4 MB ≈ 2560 個 flush 檔，每級 4 倍（4 MB → 16 MB → … → 4 GB），L0 之上約 **5～6 級**。(b) WAL 1 次 + flush 1 次 + 每級合併 1 次，約 **7～8 次**。(c) 8 × 1% = **平均 0.08 次**真正的 SST 讀取。
+
+</details>
