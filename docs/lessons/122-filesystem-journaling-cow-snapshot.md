@@ -258,3 +258,11 @@ sudo dumpe2fs /dev/loop0 | grep -i journal               # journal 大小、chec
 2. **比較題**：一顆 ext4（`data=ordered`）和一顆 ZFS，同時在「改寫一個已存在檔案中間的 4 KB」時斷電。重開後，兩邊讀到那 4 KB 的內容分別可能是什麼？哪一邊可能出現「一半新、一半舊」？為什麼？
 
 3. **實務題**：你要在一台自架的機器上跑 PostgreSQL，存一個 2 TB 的 ERP 資料庫，老闆希望「每小時一個快照、出事能回到任一小時」。有人提議直接放在 ZFS 上用 `zfs snapshot` 每小時做一次。請說出這個方案的兩個優點、兩個要注意的地方（提示：雙重寫入、快照是 crash-consistent），以及第 26 堂哪個機制可以當作替代或互補方案。
+
+<details><summary>參考答案</summary>
+
+1. **C# 存設定檔變成 0 bytes**：(a) `stream.Flush()` 只把 .NET 自己的緩衝區交給作業系統，資料還在 page cache，沒有落到磁碟。接著 `File.Move`（rename）是 metadata 操作，會被 journal 記錄、可能比資料先 commit。斷電後目錄已經指向新 inode，但資料區塊從沒寫下去，所以是 0 bytes。(b) 缺的兩次 fsync：rename **之前**對 `settings.tmp` 做 fsync（.NET 用 `FileStream.Flush(flushToDisk: true)`），rename **之後**對所在目錄做 fsync，讓新的目錄項目也持久化（.NET 沒有直接 API，要 P/Invoke `open` 目錄再 `fsync`，或用 Mono.Posix）。
+2. **ext4 vs ZFS 改寫中間 4 KB**：ext4 `data=ordered` 只 journal metadata，改寫已存在的區塊是**原地覆寫**、不經過 journal。斷電時可能讀到舊的、新的，或者在磁碟只保證 512 B 扇區原子時讀到**一半新一半舊**（torn write）。ZFS 是 CoW：新資料寫到別處，同一個 txg 結束才切換 uberblock。重開後要嘛是整塊舊的、要嘛是整塊新的，而且每個區塊都有 checksum，就算真的寫壞也查得出來。所以只有 ext4 可能出現一半新一半舊。
+3. **PostgreSQL 放 ZFS 每小時快照**：優點是 (1) 快照幾乎瞬間完成、只佔變動區塊的空間，一天 24 個也負擔得起；(2) 有 checksum/scrub 防靜默損壞，還可以用 `zfs send -i` 增量複寫到異地。要注意的是 (1) **雙重寫入**：PG 有 WAL 加 full_page_writes，ZFS 本身又是 CoW，寫入放大明顯。recordsize 預設 128K，PG 頁是 8K，要調成 8K/16K，也要控制碎片化。(2) 快照是 **crash-consistent**：還原等於 PG 剛斷電，要靠 WAL replay 才能恢復。資料目錄和 pg_wal 必須在**同一個**快照裡原子拍下（或者用 `pg_backup_start/stop` 包起來），還要實際演練還原。第 26 堂的 **WAL 歸檔 + base backup 做 PITR**（時間點還原）可以當替代或互補方案：它能回到任意一秒，不只限於整點。
+
+</details>
