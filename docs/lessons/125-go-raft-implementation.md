@@ -332,3 +332,12 @@ sequenceDiagram
 2. **Figure 8 題**：5 個節點 S1～S5。S1 是 term 2 的 leader，把 index 2 的日誌（term 2）複寫到 S1、S2 後當機。S5 用 S3、S4、S5 的票當選 term 3 的 leader，在 index 2 寫了一筆 term 3 的日誌，還沒送出就當機。S1 重啟，當選 term 4 的 leader，把 index 2（term 2）複寫到 S3，現在有 3 台（過半數）擁有它。(a) S1 這時能不能把 index 2 標記為 committed？(b) 如果能，接下來可能發生什麼壞事？(c) 正確做法是什麼？
 
 3. **持久化題**：如果你為了效能，把 `persist()` 改成「每 100ms 批次存一次」，而不是每次修改都立刻存。請舉一個具體的當機時序，說明這會如何讓同一個 term 出現兩個 leader，或讓已 commit 的日誌遺失。
+
+
+<details><summary>參考答案</summary>
+
+1. **鎖題**：3 個節點各自抱著自己的 `rf.mu` 去呼叫別人的 `RequestVote`，對方的 handler 也要拿 `rf.mu`，但那把鎖正被對方抱著、在等回應，3 台互相等待，形成**死結**。依序呼叫也會讓一台慢機器拖住整個選舉。正確寫法：(a) 在鎖內複製好參數，放掉鎖之後，每個 peer 開一個 goroutine 平行送 RPC；(b) 收到回覆時重新拿鎖，先檢查 `currentTerm` 和角色有沒有變，變了就丟掉過期的回覆，沒變才計票。
+2. **Figure 8 題**：(a) **不能**。不能只靠副本數 commit 舊 term 的日誌。(b) S1 標記 committed 後當機，S5 的最後一筆是 term 3，比 S2～S4 的 term 2 新，可以當選 term 5 的 leader，把 index 2 覆蓋成 term 3 的日誌，已 commit 的資料就不見了。(c) leader 只用計算副本數的方式 commit **目前 term** 的日誌：先把一筆 term 4 的日誌（常是當選後寫的 no-op）複寫到過半數，它一 commit，index 2 就間接 commit，S5 也不可能再當選。
+3. **持久化題**：S1 在 term 5 投票給 A，回覆之後、存檔之前當機，重啟後 `votedFor` 是空的，又在 term 5 投給 B。3 節點時 A 拿到 {A, S1}、B 拿到 {B, S1}，同一個 term 出現兩個 leader。日誌同理：follower 先回覆成功、後存檔，leader 據此 commit，follower 當機就丟了日誌，已 commit 的資料可能遺失。規則：**先 persist，再回覆 RPC**。
+
+</details>
