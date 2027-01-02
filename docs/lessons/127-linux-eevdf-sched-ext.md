@@ -176,3 +176,13 @@ scx 專案裡有好幾個可以直接用：scx_rusty（Rust 使用者態加 BPF�
 2. **延遲題**：你的 LINE OA webhook 處理程序和一個每晚跑的 PDF 批次擷取工作放在同一台 VM。白天批次工作補跑時，webhook 的 p99 延遲變高。(a) 在 CFS 時代，只能怎麼調？副作用是什麼？(b) 在 EEVDF（6.12 以上）可以怎麼調？為什麼比較好？
 
 3. **容器題**：一個 Go 1.22 服務跑在 64 核的節點上，Kubernetes CPU limit 設 2。壓測時平均 CPU 使用率只有 60%，但 p99 延遲很高。(a) 最可能的原因是什麼？要看哪個指標確認？(b) 列出兩種修法。
+
+<details><summary>參考答案</summary>
+
+1. **EEVDF 題**：(a) eligible 的條件是 vruntime ≤ V（lag ≥ 0）。A（10）和 B（12）eligible，C（14）超前、不 eligible。(b) 在 A、B 中挑 deadline 最早的 **B**（13 < 16）。C 的 deadline 15 也比 A 早，但 C 已經拿超過應得的份額，不能跑；A 的 vruntime 最小，但那是 CFS 的挑法，EEVDF 看的是 eligible 任務中的最早 deadline。B 的 slice 比較短（deadline 離 vruntime 近），所以較早輪到。
+
+2. **延遲題**：(a) CFS 只能調權重：把 webhook 程序的 nice 調低（或把批次工作 nice 調高、放進低 cpu.weight 的 cgroup）。副作用是份額也跟著變：webhook 忙的時候會拿走更多 CPU，而批次工作可能被餓到跑不完；而且 CFS 的喚醒延遲仍由經驗法則決定，效果不一定穩定。(b) EEVDF 可以用 sched_setattr() 把 webhook 執行緒的 slice（sched_runtime）設小，讓它醒來時 deadline 很近、很快被挑中，但長期 CPU 份額仍由權重決定；批次工作則可以設大 slice，減少 context switch、提高吞吐。「多快輪到」和「分多少」分開調，不用互相犧牲。再搭配批次工作放低 cpu.weight 的 cgroup 效果更好。
+
+3. **容器題**：(a) Go 1.22 的 GOMAXPROCS 預設等於主機 CPU 數 64，不看 cgroup 限制。64 個 M 同時跑，很快用完每 100 ms 週期 200 ms 的配額，整個容器被節流到下個週期，請求卡住，p99 暴增；平均使用率看起來卻不高。看 cgroup 的 cpu.stat 中 nr_throttled、throttled_usec（或 Prometheus 的 container_cpu_cfs_throttled_periods_total）。(b) 修法：把 GOMAXPROCS 設成 2（環境變數，或 uber-go/automaxprocs）；升級到 Go 1.25 以上（GOMAXPROCS 預設參考 cgroup 限制）；拿掉 CPU limit 只留 requests（靠 cpu.weight 分配）；或提高 limit。
+
+</details>
